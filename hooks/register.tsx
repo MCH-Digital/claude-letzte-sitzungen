@@ -14,7 +14,6 @@ function istStill(s: Sitzung): boolean {
 }
 const LEER: Daten = { rows: [], fehler: '', stand: 0, farben: {} }
 const daten = { plugin: 'letzte-sitzungen', key: 'daten' } as const
-const bestaetigen = { plugin: 'letzte-sitzungen', key: 'bestaetigen' } as const
 
 function vor(iso: string, jetzt: number): string {
   const min = Math.max(0, Math.round((jetzt - Date.parse(iso)) / 60000))
@@ -124,52 +123,150 @@ function zeitStil(iso: string, jetzt: number): { color?: string; bold?: boolean;
   return { dim: true }
 }
 
-// Remote Control nur für die Sitzungen im Panel: Solange es an ist, hält die App
-// den Prozess der Sitzung (gut 500 MB) im Speicher. Fällt eine Sitzung aus dem Panel,
-// geht Remote Control aus, und die App gibt den Prozess frei.
-// Je Sitzung höchstens ein Versuch pro halbe Stunde, damit eine Ablehnung der App
-// (z. B. bei geplanten Läufen) nicht alle 30 Sekunden wiederholt wird.
+// Automatik für alles außerhalb des Panels:
+// - Remote Control nur für die Sitzungen im Panel. Solange es an ist, hält die App den
+//   Prozess der Sitzung (gut 500 MB) im Speicher.
+// - Sitzungen, die nicht mehr im Panel stehen, archiviert der Mod. Das beendet ihren
+//   Prozess. Gesichert wird danach im nächtlichen Aufräumlauf (Warteschlange).
+// Der Mod läuft in jeder Sitzung. Damit nur eine davon schaltet und archiviert,
+// hält immer eine Sitzung für 2 Minuten den Zuschlag ($.store, über alle Sitzungen).
+const ZUSCHLAG_MS = 2 * 60000
 const RC_PAUSE_MS = 30 * 60000
-const rcVersuche = new Map<string, { soll: boolean; zeit: number }>()
+const ARCHIV_JE_RUNDE = 5
+// Schrägstriche statt Backslashes: Windows versteht beide, und in JS-Strings
+// würden Backslashes als Escape gelesen.
+const AUFRAEUMEN = 'C:/Users/marvi/.claude/aufraeumen'
+const BEHALTEN = `${AUFRAEUMEN}/behalten.txt`
+const WARTESCHLANGE = `${AUFRAEUMEN}/warteschlange`
+const ich = `mod-${Math.random().toString(36).slice(2)}`
+const versuche = new Map<string, { was: string; zeit: number }>()
 
-async function rcAbgleich($: EngineInterface, alle: Record<string, unknown>[], oben: Set<string>, jetzt: number): Promise<void> {
+type Zuschlag = { owner: string; until: number }
+
+async function habeZuschlag($: EngineInterface, jetzt: number): Promise<boolean> {
+  // Ohne atomares Setzen (ältere Engine): eintragen, kurz warten, nachlesen. Haben zwei
+  // Sitzungen gleichzeitig eingetragen, gewinnt die zuletzt geschriebene.
+  try {
+    const z = (await $.store.get('zuschlag')) as Zuschlag | undefined
+    if (z && z.owner !== ich && z.until > jetzt) return false
+    if (z?.owner !== ich) {
+      await $.store.set('zuschlag', { owner: ich, until: jetzt + ZUSCHLAG_MS })
+      await new Promise<void>(fertigGewartet => $.clock.after(1500, () => fertigGewartet()))
+      const nachher = (await $.store.get('zuschlag')) as Zuschlag | undefined
+      return nachher?.owner === ich
+    }
+    await $.store.set('zuschlag', { owner: ich, until: jetzt + ZUSCHLAG_MS })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function behaltenListe($: EngineInterface): Promise<string[] | undefined> {
+  try {
+    const text = await $.fs.read(BEHALTEN)
+    return text
+      .split(/\r?\n/)
+      .map(z => (z.split('#')[0] ?? '').trim())
+      .filter(Boolean)
+  } catch {
+    return undefined
+  }
+}
+
+function geschuetzt(r: Record<string, unknown>, behalten: string[]): boolean {
+  const id = String(r.sessionId)
+  const titel = String(r.title ?? '')
+  return (
+    r.isRunning === true ||
+    r.state === 'needs_input' ||
+    r.pinned === true ||
+    (r.group !== null && r.group !== undefined) ||
+    behalten.some(b => id.includes(b) || titel === b)
+  )
+}
+
+// Merkt die Sitzung für den nächtlichen Aufräumlauf vor: Er liest ihren Verlauf,
+// sichert Erkenntnisse im Projekt und setzt Offenes in die Tagesliste.
+async function vormerken($: EngineInterface, r: { id: string; title: string; cwd: string }, wie: string, jetzt: number): Promise<void> {
+  const eintrag = { sessionId: r.id, titel: r.title, cwd: r.cwd, wie, archiviertAm: new Date(jetzt).toISOString() }
+  await $.fs.write(`${WARTESCHLANGE}/${r.id}.json`, JSON.stringify(eintrag, null, 2))
+}
+
+async function archivieren(
+  $: EngineInterface,
+  r: { id: string; title: string; cwd: string },
+  wie: 'fertig' | 'automatisch',
+  jetzt: number,
+): Promise<string | undefined> {
+  const datum = new Date(jetzt).toISOString().slice(0, 10)
+  const grund = wie === 'fertig' ? 'Fertig im Panel' : 'nicht mehr unter den letzten Sitzungen'
+  const res = await $.mcp.call('ccd_session_mgmt', 'archive_session', {
+    session_id: r.id,
+    reason: `Mod letzte-sitzungen ${datum}: ${grund}`,
+  })
+  const text = res.content.map(b => (b.type === 'text' ? b.text : '')).join('')
+  if (res.isError || !/^Archived/i.test(text)) return `nicht archiviert: ${text || 'abgelehnt'}`
+  try {
+    await vormerken($, r, wie, jetzt)
+  } catch (e) {
+    return `archiviert, aber nicht für den Aufräumlauf vorgemerkt: ${e instanceof Error ? e.message : String(e)}`
+  }
+  return undefined
+}
+
+async function automatik($: EngineInterface, alle: Record<string, unknown>[], oben: Set<string>, jetzt: number): Promise<void> {
+  if (!(await habeZuschlag($, jetzt))) return
+  const behalten = await behaltenListe($)
+  let archiviert = 0
   for (const r of alle) {
     if (r.isArchived === true) continue
     const id = String(r.sessionId)
-    const soll = oben.has(id)
-    const ist = r.remoteControlActive === true
-    if (soll === ist) {
-      rcVersuche.delete(id)
-      continue
+    const imPanel = oben.has(id)
+    const vorher = versuche.get(id)
+    const pausiert = (was: string) => vorher?.was === was && jetzt - vorher.zeit < RC_PAUSE_MS
+
+    // Außerhalb des Panels: archivieren, sofern nicht geschützt. Ohne lesbare
+    // behalten.txt wird nichts archiviert.
+    if (!imPanel && behalten && !geschuetzt(r, behalten) && archiviert < ARCHIV_JE_RUNDE && !pausiert('archiv')) {
+      versuche.set(id, { was: 'archiv', zeit: jetzt })
+      try {
+        const fehler = await archivieren($, { id, title: String(r.title ?? ''), cwd: String(r.cwd ?? '') }, 'automatisch', jetzt)
+        if (!fehler || fehler.startsWith('archiviert')) {
+          archiviert++
+          if (fehler) $.ui.toast(`„${String(r.title ?? '')}“ ${kurz(fehler, 140)}`)
+          continue
+        }
+      } catch {
+        // nächster Versuch nach der Pause
+      }
     }
-    const vorher = rcVersuche.get(id)
-    if (vorher && vorher.soll === soll && jetzt - vorher.zeit < RC_PAUSE_MS) continue
-    rcVersuche.set(id, { soll, zeit: jetzt })
+
+    const soll = imPanel
+    if (soll === (r.remoteControlActive === true)) continue
+    const was = soll ? 'rc-an' : 'rc-aus'
+    if (pausiert(was)) continue
+    versuche.set(id, { was, zeit: jetzt })
     try {
       await $.mcp.call('ccd_session_mgmt', 'set_remote_control', { session_id: id, enabled: soll })
     } catch {
       // Abgelehnt oder nicht erreichbar: nächster Versuch nach der Pause.
     }
   }
+  if (archiviert > 0) $.ui.toast(`${archiviert} ältere Sitzung${archiviert === 1 ? '' : 'en'} archiviert.`)
 }
 
-// Schickt der Sitzung den Auftrag, sich selbst abzuschließen. Die Sitzung kennt ihren
-// Verlauf am besten und weiß, was noch offen ist.
-const FERTIG_AUFTRAG = [
-  'Ich bin mit dieser Sitzung fertig. Bitte schließe sie ab, ohne Rückfragen, außer etwas würde sonst verloren gehen:',
-  '1. Prüfe, ob bleibende Erkenntnisse aus dieser Sitzung (Entscheidungen, Kontakte, Zahlen, Einstellungen) schon im Projekt stehen (PROJEKTSTAND.md, docs, README). Ergänze Fehlendes kurz, nur Fakten aus der Sitzung, keine Zugangsdaten.',
-  '2. Lege für alles, was noch offen ist (angekündigte nächste Schritte, offene Fragen an mich, nicht committete oder nicht deployte Änderungen), einen Punkt in der Tagesliste der Projektzentrale an (punkt.py, --quelle sitzung, stabiler Schlüssel). Nicht selbst committen oder deployen.',
-  '3. Archiviere danach diese Sitzung mit archive_session und session_id "self". Schreibe vorher in zwei, drei Sätzen, was du gesichert und welche Punkte du angelegt hast.',
-].join('\n')
-
+// „Fertig“: archiviert die Sitzung sofort (Prozess und RAM frei) und merkt sie
+// für den nächtlichen Aufräumlauf vor, der Erkenntnisse und Offenes sichert.
 async function fertig($: EngineInterface, s: Sitzung): Promise<void> {
   try {
-    const res = await $.mcp.call('ccd_session_mgmt', 'send_message', { session_id: s.id, message: FERTIG_AUFTRAG })
-    const text = res.content.map(b => (b.type === 'text' ? b.text : '')).join('')
-    if (res.isError) $.ui.toast(`„${s.title}“: Auftrag nicht zugestellt. ${kurz(text, 120)}`)
-    else $.ui.toast(`„${s.title}“ schließt sich ab und archiviert sich danach.`)
+    const jetzt = await $.clock.now()
+    const fehler = await archivieren($, { id: s.id, title: s.title, cwd: s.cwd ?? '' }, 'fertig', jetzt)
+    if (fehler) $.ui.toast(`„${s.title}“ ${kurz(fehler, 140)}`)
+    else $.ui.toast(`„${s.title}“ archiviert. Gesichert wird im nächtlichen Aufräumlauf.`)
+    if (!fehler || fehler.startsWith('archiviert')) await aktualisieren($, true)
   } catch (err) {
-    $.ui.toast(`„${s.title}“: Auftrag nicht zugestellt. ${err instanceof Error ? err.message : String(err)}`)
+    $.ui.toast(`„${s.title}“ nicht archiviert: ${err instanceof Error ? err.message : String(err)}`)
   }
 }
 
@@ -187,12 +284,13 @@ async function holen($: EngineInterface): Promise<Daten> {
       id: String(r.sessionId),
       title: String(r.title ?? '(ohne Titel)'),
       project: projekt(r.cwd),
+      cwd: typeof r.cwd === 'string' ? r.cwd : undefined,
       isRunning: r.isRunning === true,
       lastActivityAt: String(r.lastActivityAt ?? ''),
       link: typeof r.link === 'string' ? r.link : undefined,
     }))
     const mitInfos = (await mitDetails($, rows)).filter(r => !istStill(r)).slice(0, ANZAHL)
-    void rcAbgleich($, alle, new Set(mitInfos.map(r => r.id)), stand)
+    void automatik($, alle, new Set(mitInfos.map(r => r.id)), stand)
     const farben = await farbenMerken($, mitInfos.map(r => r.project))
     return { rows: mitInfos, fehler: '', stand, farben }
   } catch (err) {
@@ -306,7 +404,6 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const { value: d = LEER } = await $.state.get(daten)
-    const { value: offen = '' } = await $.state.get(bestaetigen)
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -360,26 +457,10 @@ export const register: Register = on => {
                   {s.vorschau}
                 </Text>
               )}
-              {offen === s.id ? (
-                <Box flexDirection="row" gap={1}>
-                  <Text bold color={SCHRIFT}>Abschließen und archivieren?</Text>
-                  <Button
-                    key={`ja-${s.id}`}
-                    onPress={async () => {
-                      await $.state.set(bestaetigen, '')
-                      await fertig($, s)
-                    }}
-                  >
-                    Ja
-                  </Button>
-                  <Button key={`nein-${s.id}`} onPress={async () => void (await $.state.set(bestaetigen, ''))}>
-                    Abbrechen
-                  </Button>
-                </Box>
-              ) : s.isRunning ? null : (
+              {!s.isRunning && (
                 <Box flexDirection="row">
-                  <Button key={`fertig-${s.id}`} onPress={async () => void (await $.state.set(bestaetigen, s.id))}>
-                    Fertig
+                  <Button key={`fertig-${s.id}`} onPress={() => void fertig($, s)}>
+                    <Text color={SCHRIFT}>Fertig</Text>
                   </Button>
                 </Box>
               )}

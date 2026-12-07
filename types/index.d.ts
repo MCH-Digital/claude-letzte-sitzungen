@@ -2,6 +2,8 @@ export type Sitzung = {
   id: string
   title: string
   project: string
+  /** Arbeitsordner der Sitzung, für die Warteschlange des Aufräumlaufs. */
+  cwd?: string
   isRunning: boolean
   lastActivityAt: string
   link?: string
@@ -17,10 +19,6 @@ export type Daten = { rows: Sitzung[]; fehler: string; stand: number; farben: Re
 
 declare module 'claude-code' {
   interface PluginState {
-    'letzte-sitzungen': {
-      daten: Daten
-      /** Sitzung, bei der „Fertig“ einmal gedrückt wurde und auf Bestätigung wartet ('' = keine). */
-      bestaetigen: string
-    }
+    'letzte-sitzungen': { daten: Daten }
   }
 }
