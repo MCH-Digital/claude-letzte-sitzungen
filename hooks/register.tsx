@@ -206,7 +206,15 @@ async function archivieren(
     reason: `Mod letzte-sitzungen ${datum}: ${grund}`,
   })
   const text = res.content.map(b => (b.type === 'text' ? b.text : '')).join('')
-  if (res.isError || !/^Archived/i.test(text)) return `nicht archiviert: ${text || 'abgelehnt'}`
+  if (res.isError || !/^Archived/i.test(text)) {
+    // Die App archiviert keine Sitzung mit laufender Hintergrundarbeit (Agent,
+    // Überwachung, Schleife). Das lässt sich nicht erzwingen, nur verständlich melden.
+    if (/live work|still working/i.test(text))
+      return 'nicht archiviert: Dort läuft noch Hintergrundarbeit (Agent, Überwachung oder Schleife). Erst in der Sitzung beenden, dann „Fertig“.'
+    if (/pinned/i.test(text)) return 'nicht archiviert: Die Sitzung ist angeheftet.'
+    if (/on screen|open/i.test(text)) return 'nicht archiviert: Die Sitzung ist gerade auf dem Bildschirm offen.'
+    return `nicht archiviert: ${text || 'abgelehnt'}`
+  }
   try {
     await vormerken($, r, wie, jetzt)
   } catch (e) {
@@ -234,7 +242,7 @@ async function automatik($: EngineInterface, alle: Record<string, unknown>[], ob
         const fehler = await archivieren($, { id, title: String(r.title ?? ''), cwd: String(r.cwd ?? '') }, 'automatisch', jetzt)
         if (!fehler || fehler.startsWith('archiviert')) {
           archiviert++
-          if (fehler) $.ui.toast(`„${String(r.title ?? '')}“ ${kurz(fehler, 140)}`)
+          if (fehler) $.ui.toast(`„${String(r.title ?? '')}“ ${kurz(fehler, 200)}`)
           continue
         }
       } catch {
@@ -262,7 +270,7 @@ async function fertig($: EngineInterface, s: Sitzung): Promise<void> {
   try {
     const jetzt = await $.clock.now()
     const fehler = await archivieren($, { id: s.id, title: s.title, cwd: s.cwd ?? '' }, 'fertig', jetzt)
-    if (fehler) $.ui.toast(`„${s.title}“ ${kurz(fehler, 140)}`)
+    if (fehler) $.ui.toast(`„${s.title}“ ${kurz(fehler, 200)}`)
     else $.ui.toast(`„${s.title}“ archiviert. Gesichert wird im nächtlichen Aufräumlauf.`)
     if (!fehler || fehler.startsWith('archiviert')) await aktualisieren($, true)
   } catch (err) {
