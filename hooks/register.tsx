@@ -14,6 +14,7 @@ function istStill(s: Sitzung): boolean {
 }
 const LEER: Daten = { rows: [], fehler: '', stand: 0, farben: {} }
 const daten = { plugin: 'letzte-sitzungen', key: 'daten' } as const
+const bestaetigen = { plugin: 'letzte-sitzungen', key: 'bestaetigen' } as const
 
 function vor(iso: string, jetzt: number): string {
   const min = Math.max(0, Math.round((jetzt - Date.parse(iso)) / 60000))
@@ -123,14 +124,65 @@ function zeitStil(iso: string, jetzt: number): { color?: string; bold?: boolean;
   return { dim: true }
 }
 
+// Remote Control nur für die Sitzungen im Panel: Solange es an ist, hält die App
+// den Prozess der Sitzung (gut 500 MB) im Speicher. Fällt eine Sitzung aus dem Panel,
+// geht Remote Control aus, und die App gibt den Prozess frei.
+// Je Sitzung höchstens ein Versuch pro halbe Stunde, damit eine Ablehnung der App
+// (z. B. bei geplanten Läufen) nicht alle 30 Sekunden wiederholt wird.
+const RC_PAUSE_MS = 30 * 60000
+const rcVersuche = new Map<string, { soll: boolean; zeit: number }>()
+
+async function rcAbgleich($: EngineInterface, alle: Record<string, unknown>[], oben: Set<string>, jetzt: number): Promise<void> {
+  for (const r of alle) {
+    if (r.isArchived === true) continue
+    const id = String(r.sessionId)
+    const soll = oben.has(id)
+    const ist = r.remoteControlActive === true
+    if (soll === ist) {
+      rcVersuche.delete(id)
+      continue
+    }
+    const vorher = rcVersuche.get(id)
+    if (vorher && vorher.soll === soll && jetzt - vorher.zeit < RC_PAUSE_MS) continue
+    rcVersuche.set(id, { soll, zeit: jetzt })
+    try {
+      await $.mcp.call('ccd_session_mgmt', 'set_remote_control', { session_id: id, enabled: soll })
+    } catch {
+      // Abgelehnt oder nicht erreichbar: nächster Versuch nach der Pause.
+    }
+  }
+}
+
+// Schickt der Sitzung den Auftrag, sich selbst abzuschließen. Die Sitzung kennt ihren
+// Verlauf am besten und weiß, was noch offen ist.
+const FERTIG_AUFTRAG = [
+  'Ich bin mit dieser Sitzung fertig. Bitte schließe sie ab, ohne Rückfragen, außer etwas würde sonst verloren gehen:',
+  '1. Prüfe, ob bleibende Erkenntnisse aus dieser Sitzung (Entscheidungen, Kontakte, Zahlen, Einstellungen) schon im Projekt stehen (PROJEKTSTAND.md, docs, README). Ergänze Fehlendes kurz, nur Fakten aus der Sitzung, keine Zugangsdaten.',
+  '2. Lege für alles, was noch offen ist (angekündigte nächste Schritte, offene Fragen an mich, nicht committete oder nicht deployte Änderungen), einen Punkt in der Tagesliste der Projektzentrale an (punkt.py, --quelle sitzung, stabiler Schlüssel). Nicht selbst committen oder deployen.',
+  '3. Archiviere danach diese Sitzung mit archive_session und session_id "self". Schreibe vorher in zwei, drei Sätzen, was du gesichert und welche Punkte du angelegt hast.',
+].join('\n')
+
+async function fertig($: EngineInterface, s: Sitzung): Promise<void> {
+  try {
+    const res = await $.mcp.call('ccd_session_mgmt', 'send_message', { session_id: s.id, message: FERTIG_AUFTRAG })
+    const text = res.content.map(b => (b.type === 'text' ? b.text : '')).join('')
+    if (res.isError) $.ui.toast(`„${s.title}“: Auftrag nicht zugestellt. ${kurz(text, 120)}`)
+    else $.ui.toast(`„${s.title}“ schließt sich ab und archiviert sich danach.`)
+  } catch (err) {
+    $.ui.toast(`„${s.title}“: Auftrag nicht zugestellt. ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 async function holen($: EngineInterface): Promise<Daten> {
   const stand = await $.clock.now()
   try {
     // Mehr holen als angezeigt wird, weil stille Läufe („OK:“) danach wegfallen.
-    const res = await $.mcp.call('ccd_session_mgmt', 'list_sessions', { limit: ANZAHL + RESERVE })
+    // Alle holen: Der Remote-Control-Abgleich braucht auch die älteren Sitzungen.
+    const res = await $.mcp.call('ccd_session_mgmt', 'list_sessions', { limit: 200 })
     const text = res.content.map(b => (b.type === 'text' ? b.text : '')).join('')
     if (res.isError) return { rows: [], fehler: text || 'Fehler beim Abruf', stand, farben: {} }
-    const raw = JSON.parse(text) as Record<string, unknown>[]
+    const alle = JSON.parse(text) as Record<string, unknown>[]
+    const raw = alle.slice(0, ANZAHL + RESERVE)
     const rows: Sitzung[] = raw.map(r => ({
       id: String(r.sessionId),
       title: String(r.title ?? '(ohne Titel)'),
@@ -140,6 +192,7 @@ async function holen($: EngineInterface): Promise<Daten> {
       link: typeof r.link === 'string' ? r.link : undefined,
     }))
     const mitInfos = (await mitDetails($, rows)).filter(r => !istStill(r)).slice(0, ANZAHL)
+    void rcAbgleich($, alle, new Set(mitInfos.map(r => r.id)), stand)
     const farben = await farbenMerken($, mitInfos.map(r => r.project))
     return { rows: mitInfos, fehler: '', stand, farben }
   } catch (err) {
@@ -253,6 +306,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const { value: d = LEER } = await $.state.get(daten)
+    const { value: offen = '' } = await $.state.get(bestaetigen)
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -305,6 +359,29 @@ export const register: Register = on => {
                   {s.zuletzt === 'du' ? 'Du: ' : ''}
                   {s.vorschau}
                 </Text>
+              )}
+              {offen === s.id ? (
+                <Box flexDirection="row" gap={1}>
+                  <Text bold color={SCHRIFT}>Abschließen und archivieren?</Text>
+                  <Button
+                    key={`ja-${s.id}`}
+                    onPress={async () => {
+                      await $.state.set(bestaetigen, '')
+                      await fertig($, s)
+                    }}
+                  >
+                    Ja
+                  </Button>
+                  <Button key={`nein-${s.id}`} onPress={async () => void (await $.state.set(bestaetigen, ''))}>
+                    Abbrechen
+                  </Button>
+                </Box>
+              ) : s.isRunning ? null : (
+                <Box flexDirection="row">
+                  <Button key={`fertig-${s.id}`} onPress={async () => void (await $.state.set(bestaetigen, s.id))}>
+                    Fertig
+                  </Button>
+                </Box>
               )}
               </Box>
             </Box>

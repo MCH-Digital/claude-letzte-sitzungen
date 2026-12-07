@@ -17,6 +17,10 @@ export type Daten = { rows: Sitzung[]; fehler: string; stand: number; farben: Re
 
 declare module 'claude-code' {
   interface PluginState {
-    'letzte-sitzungen': { daten: Daten }
+    'letzte-sitzungen': {
+      daten: Daten
+      /** Sitzung, bei der „Fertig“ einmal gedrückt wurde und auf Bestätigung wartet ('' = keine). */
+      bestaetigen: string
+    }
   }
 }
